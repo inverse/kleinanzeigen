@@ -16,8 +16,10 @@ from kleinanzeigen.mobile import (
     LOCATIONS_NS,
     _best_location,
     _detail_from_ad,
+    _get_json,
     _listing_from_ad,
     _parse_published_at,
+    _parse_search_page,
     _search_params,
     iter_search,
     resolve_category_id,
@@ -158,6 +160,9 @@ def test_search_params_default_omits_new_filters():
         "shippable",
         "buyNowOnly",
         "includeTopAds",
+        "distance",
+        "minPrice",
+        "maxPrice",
     ):
         assert key not in request
 
@@ -520,3 +525,169 @@ def test_iter_search_exclude_title_only(categories_session, clean_category_cache
         )
         == []
     )
+
+
+def test_search_params_price_and_radius():
+    request = _search_params(
+        SearchParams(
+            query="x", location="Berlin", radius=5, min_price=10, max_price=100
+        ),
+        "1234",
+        "217",
+    )
+    assert request["distance"] == 5
+    assert request["minPrice"] == 10
+    assert request["maxPrice"] == 100
+
+
+def test_parse_search_page_numfound_variants():
+    params = SearchParams(query="x")
+
+    def page(num_found):
+        return {ADS_NS: {"value": {"paging": {"numFound": num_found}, "ad": [_ad()]}}}
+
+    assert _parse_search_page({}, params) == (None, [])
+    total, listings = _parse_search_page(page("25"), params)
+    assert total == 25
+    assert len(listings) == 1
+    assert _parse_search_page(page("many"), params)[0] is None
+    assert _parse_search_page(page(1.5), params)[0] is None
+
+
+@pytest.fixture
+def no_sleep(monkeypatch):
+    """Skip retry and pagination backoff sleeps."""
+
+    async def _instant(_seconds: float) -> None:
+        return None
+
+    monkeypatch.setattr(asyncio, "sleep", _instant)
+
+
+def test_get_json_retries_transient_error(no_sleep):
+    calls = []
+
+    def handler(request):
+        calls.append(request.url.path)
+        if len(calls) == 1:
+            return httpx.Response(429)
+        return httpx.Response(200, json={"ok": True})
+
+    session = httpx.AsyncClient(transport=httpx.MockTransport(handler), timeout=30)
+    try:
+        data = _run(
+            _get_json(session, "https://api.kleinanzeigen.de/x", {}, max_retries=2)
+        )
+    finally:
+        _run(session.aclose())
+
+    assert data == {"ok": True}
+    assert len(calls) == 2
+
+
+def test_get_json_raises_after_retries_exhausted(no_sleep):
+    calls = 0
+
+    def handler(request):
+        nonlocal calls
+        calls += 1
+        return httpx.Response(500)
+
+    session = httpx.AsyncClient(transport=httpx.MockTransport(handler), timeout=30)
+    try:
+        with pytest.raises(
+            mobile.KleinanzeigenError, match="mobile API request failed"
+        ):
+            _run(
+                _get_json(session, "https://api.kleinanzeigen.de/x", {}, max_retries=2)
+            )
+    finally:
+        _run(session.aclose())
+
+    assert calls == 3
+
+
+def test_iter_search_unresolvable_category_raises(
+    categories_session, clean_category_cache
+):
+    session, _ = categories_session
+
+    async def drain():
+        async for _progress, _listings in iter_search(
+            session,
+            SearchParams(query="x", category="fliegende"),
+            page_delay=0,
+            max_retries=0,
+        ):
+            pass
+
+    with pytest.raises(mobile.KleinanzeigenError, match="could not resolve category"):
+        _run(drain())
+
+
+@pytest.fixture
+def empty_locations_session():
+    def handler(request):
+        return httpx.Response(200, json={LOCATIONS_NS: {"value": {"location": []}}})
+
+    session = httpx.AsyncClient(transport=httpx.MockTransport(handler), timeout=30)
+    yield session
+    _run(session.aclose())
+
+
+def test_iter_search_unresolvable_location_raises(empty_locations_session):
+    session = empty_locations_session
+
+    async def drain():
+        async for _progress, _listings in iter_search(
+            session,
+            SearchParams(query="x", location="nirgendwo"),
+            page_delay=0,
+            max_retries=0,
+        ):
+            pass
+
+    with pytest.raises(mobile.KleinanzeigenError, match="could not resolve location"):
+        _run(drain())
+
+
+@pytest.fixture
+def paged_session():
+    requests = []
+
+    def handler(request):
+        requests.append(str(request.url))
+        return httpx.Response(
+            200,
+            json={
+                ADS_NS: {
+                    "value": {
+                        "paging": {"numFound": _val(30)},
+                        "ad": [_ad()],
+                    }
+                }
+            },
+        )
+
+    session = httpx.AsyncClient(transport=httpx.MockTransport(handler), timeout=30)
+    yield session, requests
+    _run(session.aclose())
+
+
+def test_iter_search_stops_at_reported_total_pages(paged_session, no_sleep):
+    session, requests = paged_session
+
+    async def drain():
+        out = []
+        async for progress, listings in iter_search(
+            session, SearchParams(query="x", pages=0), page_delay=0, max_retries=0
+        ):
+            out.append((progress, listings))
+        return out
+
+    pages = _run(drain())
+
+    # numFound=30 -> total_pages=2, so a third API page is never requested.
+    assert [progress.page for progress, _ in pages] == [1, 2]
+    assert pages[0][0].total_pages == 2
+    assert len([r for r in requests if "/api/ads.json" in r]) == 2

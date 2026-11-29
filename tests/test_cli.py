@@ -4,6 +4,7 @@ import asyncio
 import re
 from datetime import datetime
 
+import pytest
 import pytest_socket
 from click.testing import CliRunner
 from rich.console import Console
@@ -14,6 +15,7 @@ from kleinanzeigen.models import (
     ListingDetail,
     Location,
     Price,
+    SearchParams,
     SearchResult,
     Seller,
 )
@@ -182,3 +184,40 @@ def test_print_table_escapes_markup(capsys):
     assert "Bike [/] [cheap]" in rendered
     assert "Berlin [bold]" in rendered
     assert "bike [/]" in rendered
+
+
+def test_run_iter_search_collects_pages(monkeypatch):
+    async def fake_iter(self, params):
+        yield cli.PageProgress(1, None, None), [_listing("a")]
+        yield cli.PageProgress(2, 60, 3), [_listing("b")]
+        yield cli.PageProgress(3, 60, 3), [_listing("c")]
+        yield cli.PageProgress(4, None, None), [_listing("d")]
+
+    monkeypatch.setattr(cli.Kleinanzeigen, "iter_search", fake_iter)
+    pytest_socket.enable_socket()
+    try:
+        result = cli._run_iter_search(
+            SearchParams(query="x", pages=0), show_progress=False
+        )
+    finally:
+        pytest_socket.disable_socket()
+
+    assert [listing.ad_id for listing in result.listings] == ["a", "b", "c", "d"]
+    assert result.pages_fetched == 4
+
+
+def test_run_iter_search_reraises_worker_error(monkeypatch):
+    class BoomError(Exception):
+        pass
+
+    async def fake_iter(self, params):
+        raise BoomError("kaputt")
+        yield  # pragma: no cover - makes this an async generator
+
+    monkeypatch.setattr(cli.Kleinanzeigen, "iter_search", fake_iter)
+    pytest_socket.enable_socket()
+    try:
+        with pytest.raises(BoomError, match="kaputt"):
+            cli._run_iter_search(SearchParams(query="x"), show_progress=False)
+    finally:
+        pytest_socket.disable_socket()
