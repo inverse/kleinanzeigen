@@ -10,11 +10,15 @@ import pytest_socket
 from fastmcp.exceptions import ToolError, ValidationError
 
 from kleinanzeigen import mcp_server
+from kleinanzeigen.format import ErrorResponse
 from kleinanzeigen.mobile import PageProgress
 from kleinanzeigen.models import (
     AdType,
+    Category,
     Listing,
+    ListingDetail,
     PosterType,
+    Price,
     SearchParams,
     SearchResult,
     SortField,
@@ -27,6 +31,10 @@ class _FakeClient:
     def __init__(self, *args: object, **kwargs: object) -> None:
         self.calls: list[tuple[SearchParams, int | None]] = []
         self._params: SearchParams | None = None
+        self.categories: list[Category] = []
+        self.detail: ListingDetail | None = None
+        self.listing_args: list[str] = []
+        self.category_queries: list[str | None] = []
 
     async def __aenter__(self) -> Self:
         return self
@@ -66,6 +74,14 @@ class _FakeClient:
         return SearchResult(
             listings=[listing], total_results=1, total_pages=1, pages_fetched=1
         )
+
+    async def list_categories(self, query: str | None = None) -> list[Category]:
+        self.category_queries.append(query)
+        return self.categories
+
+    async def get_listing(self, url_or_id: str) -> ListingDetail | None:
+        self.listing_args.append(url_or_id)
+        return self.detail
 
 
 @pytest.fixture
@@ -193,3 +209,46 @@ def test_report_pages_total_only_when_fetch_count_is_exact() -> None:
     # page=1, pages=2, total_pages=3 -> exactly 2 pages will be fetched.
     assert exact == [(1, 2), (2, 2)]
     assert unknown == [(1, None), (2, None)]
+
+
+def _run(awaitable: Any) -> Any:
+    # asyncio needs socketpair; the autouse fixture re-disables sockets afterwards.
+    pytest_socket.enable_socket()
+    try:
+        return asyncio.run(awaitable)
+    finally:
+        pytest_socket.disable_socket()
+
+
+def test_get_listing_tool_returns_detail(fake_client: _FakeClient) -> None:
+    detail = ListingDetail(
+        ad_id="1",
+        url="https://www.kleinanzeigen.de/s-anzeige/x/1",
+        title="Bike",
+        status="active",
+        price=Price(amount=None),
+    )
+    fake_client.detail = detail
+
+    result = _run(mcp_server.get_listing("123"))
+
+    assert result is detail
+    assert fake_client.listing_args == ["123"]
+
+
+def test_get_listing_tool_returns_error_when_missing(
+    fake_client: _FakeClient,
+) -> None:
+    result = _run(mcp_server.get_listing("999"))
+
+    assert isinstance(result, ErrorResponse)
+    assert result.error == "listing not found or removed"
+
+
+def test_list_categories_tool_returns_tree(fake_client: _FakeClient) -> None:
+    fake_client.categories = [Category(id="1", name="Autos", path="Autos")]
+
+    result = _run(mcp_server.list_categories("auto"))
+
+    assert result == fake_client.categories
+    assert fake_client.category_queries == ["auto"]
