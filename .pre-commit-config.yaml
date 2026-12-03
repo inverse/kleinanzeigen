@@ -20,9 +20,9 @@ repos:
   - id: mypy
     additional_dependencies:
       - pydantic>=2.14.4
-      - httpx>=0.28.1
+      - httpx>=0.29.0
       - mcp>=2.3.0
-      - fastmcp>=4.2.4
+      - fastmcp>=4.2.6
       - click>=8.5.1
       - humanize>=4.17.0
       - rich>=15.0.0
